@@ -7,6 +7,7 @@ pub mod pages;
 pub mod placement;
 pub mod print;
 pub mod printer_conditions;
+pub mod source_profiles;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

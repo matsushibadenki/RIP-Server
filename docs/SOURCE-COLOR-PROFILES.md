@@ -49,8 +49,7 @@ traversal and unsupported cases produce `INCOMPLETE`, not a claim of no profiles
 `DECLARATIONS_INSPECTED` means only completion within the stated passive scope;
 an empty list does not prove the document has no color management.
 
-The worker checks source hash/size again against the analysis, then appends it once
-to source-validation evidence while its current RIPPING lease remains valid.
+The worker verifies the source hash and byte count against the analysis, then stores the analysis and source-validation evidence in a single transaction under its active RIPPING lease.
 Historical reports are not rewritten. The nested evidence is:
 
 ```text
@@ -102,7 +101,7 @@ PDFはcatalogから到達する辞書／配列、PSは静的DSC宣言が対象�
 上限は原稿32 MiB、4096訪問・深さ32、64件、ICC各4 MiB・合計16 MiB、出力64 KiBです。
 
 上記MuPDFイメージの再構築が必要です。通常workerのみが解析し、HTTP／MCP側へDocker権限は追加しません。
-原稿hash・byte数・run・有効なleaseを確認し、公開前のsource-validationへ一度だけ追記します。
+原稿のハッシュ・バイト数と実行中のワーカーのリースを確認し、ICC解析と原稿検査結果を同じトランザクションで保存します。
 既存の証跡APIと結果ReceiptからJCS digest付き `colorProfileAnalysis` を取得できます。
 古い／処理中の記録でfieldがない場合を「ICCなし」と解釈しないでください。
 
@@ -124,7 +123,7 @@ PDF范围为catalog可达的字典／数组图，PS范围为静态DSC声明；�
 ICC每条4 MiB／总计16 MiB、输出64 KiB。
 
 须重建上述MuPDF镜像。仅可信worker执行，不给HTTP／MCP增加Docker权限。
-检查源hash、byte数、run及有效lease，在发布前一次性追加到source-validation。
+验证源文件的哈希、字节数及当前工作进程的有效租约，在同一事务中保存ICC分析和原稿检查结果。
 现有证据API及结果Receipt包含带JCS digest的 `colorProfileAnalysis`。
 旧记录或处理中的字段缺失不表示没有ICC。
 

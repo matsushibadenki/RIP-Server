@@ -39,17 +39,7 @@ impl Repository {
         {
             return Err(StorageError::Conflict);
         }
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE jobs SET revision=revision WHERE id=?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        let payload: Option<String> = sqlx::query_scalar("SELECT j.payload FROM jobs j JOIN worker_leases l ON j.id=l.job_id WHERE j.id=? AND l.run_id=? AND l.expires_at>? AND json_extract(j.payload,'$.state')='RIPPING'")
-            .bind(id.to_string()).bind(run.to_string()).bind(now()).fetch_optional(&mut *tx).await?;
-        let job: Job = serde_json::from_str(&payload.ok_or(StorageError::Conflict)?)?;
-        if job.worker_run_id != Some(run) {
-            return Err(StorageError::Conflict);
-        }
+        let (mut tx, job) = self.worker_transaction(id, run).await?;
         let previous: Option<String> = sqlx::query_scalar("SELECT d.payload FROM job_event_details d JOIN job_events e ON e.sequence=d.sequence WHERE e.job_id=? AND json_extract(d.payload,'$.progressPhase')=? ORDER BY e.sequence DESC LIMIT 1")
             .bind(id.to_string()).bind(phase).fetch_optional(&mut *tx).await?;
         if let Some(previous) = previous {

@@ -542,6 +542,35 @@ impl Repository {
         row.map(|row| serde_json::from_str(row.get("payload")).map_err(StorageError::from))
             .transpose()
     }
+    /// Take the write lock before inspecting the lease, so ownership cannot
+    /// change between the check and the caller's progress or evidence write.
+    async fn worker_transaction(
+        &self,
+        id: Uuid,
+        run: Uuid,
+    ) -> Result<(sqlx::Transaction<'_, sqlx::Sqlite>, Job), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE jobs SET revision=revision WHERE id=?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT j.payload FROM jobs j JOIN worker_leases l ON j.id=l.job_id
+             WHERE j.id=? AND l.run_id=? AND l.expires_at>?
+               AND json_extract(j.payload,'$.state')='RIPPING'",
+        )
+        .bind(id.to_string())
+        .bind(run.to_string())
+        .bind(now())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let job: Job = serde_json::from_str(&payload.ok_or(StorageError::Conflict)?)?;
+        if job.worker_run_id != Some(run) {
+            return Err(StorageError::Conflict);
+        }
+        Ok((tx, job))
+    }
+
     pub async fn claim_queued(
         &self,
         mut job: Job,

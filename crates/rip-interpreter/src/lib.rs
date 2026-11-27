@@ -253,24 +253,7 @@ impl SandboxConfig {
             Ok::<_, InterpreterError>(rendered)
         })
         .await;
-        if !matches!(&result, Ok(Ok(_))) {
-            let _ = child.kill().await;
-        }
-        // Explicitly remove the container: killing the Docker client does not stop the interpreter.
-        let cleanup = tokio::time::timeout(
-            Duration::from_secs(10),
-            Command::new("docker")
-                .args(["rm", "-f", &name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await;
-        if !matches!(cleanup,Ok(Ok(status)) if status.success()) {
-            return Err(InterpreterError::Rejected("container_cleanup_failed"));
-        }
-        result.map_err(|_| InterpreterError::Rejected("resource_limit_timeout"))?
+        finish_container(child, &name, result, "resource_limit_timeout").await
     }
 }
 #[derive(Default, Clone)]
@@ -398,6 +381,33 @@ pub async fn cleanup_abandoned_source(source: &Path) -> Result<(), InterpreterEr
     }
     Ok(())
 }
+/// Killing a Docker client alone leaves its interpreter running. Cleanup failure
+/// takes precedence so the caller can retain the mounted source for recovery.
+async fn finish_container<T>(
+    mut child: tokio::process::Child,
+    name: &str,
+    result: Result<Result<T, InterpreterError>, tokio::time::error::Elapsed>,
+    timeout_code: &'static str,
+) -> Result<T, InterpreterError> {
+    if !matches!(result, Ok(Ok(_))) {
+        let _ = child.kill().await;
+    }
+    let cleanup = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["rm", "-f", name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    if !matches!(cleanup, Ok(Ok(status)) if status.success()) {
+        return Err(InterpreterError::Rejected("container_cleanup_failed"));
+    }
+    result.map_err(|_| InterpreterError::Rejected(timeout_code))?
+}
+
 async fn cleanup_one_source(source: &Path) -> Result<(), InterpreterError> {
     let source = tokio::fs::canonicalize(source).await?;
     let source = source
@@ -573,46 +583,14 @@ async fn inspect_script(
                 value["pages"].as_array().unwrap().len() as u32,
             )
             .map_err(|_| InterpreterError::Rejected("invalid_font_usage"))?;
-        } else if value["schemaVersion"] != 1
-            || value["profile"] != "org.jrip.source-color-profiles-v1"
-            || value["automaticSelection"] != false
-            || value["outputIntentIsInputProfile"] != false
-            || !matches!(
-                value["status"].as_str(),
-                Some("DECLARATIONS_INSPECTED" | "INCOMPLETE")
-            )
-            || !value["profiles"]
-                .as_array()
-                .is_some_and(|profiles| profiles.len() <= 64)
-        {
-            return Err(InterpreterError::Rejected(
-                "invalid_source_profile_analysis",
-            ));
-        }
-        if !strict_pdf {
-            rip_core::pages::validate_page_profile_declarations(&value, None)
-                .map_err(|_| InterpreterError::Rejected("invalid_page_profile_declarations"))?;
+        } else {
+            rip_core::source_profiles::validate(&value, None)
+                .map_err(|error| InterpreterError::Rejected(error.0))?;
         }
         Ok(value)
     })
     .await;
-    if !matches!(result, Ok(Ok(_))) {
-        let _ = child.kill().await;
-    }
-    let cleanup = tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new("docker")
-            .args(["rm", "-f", &name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await;
-    if !matches!(cleanup,Ok(Ok(status)) if status.success()) {
-        return Err(InterpreterError::Rejected("container_cleanup_failed"));
-    }
-    result.map_err(|_| InterpreterError::Rejected("inspection_timeout"))?
+    finish_container(child, &name, result, "inspection_timeout").await
 }
 
 /// Distinguish a missing container from an unavailable Docker daemon before reclaiming source files.

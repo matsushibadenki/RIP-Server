@@ -108,21 +108,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err(std::io::Error::other("invalid_empty_selection"));
                 }
-                repo.record_source_validation_with_geometry(
-                    id,
-                    run_id,
-                    &job.source_sha256,
-                    validated.source_bytes,
-                    rendered
+                let validation = rip_storage::source_validation::SourceValidation {
+                    hash: &job.source_sha256,
+                    bytes: validated.source_bytes,
+                    pages: rendered
                         .source_page_count
                         .unwrap_or(rendered.pages.len() as u32),
-                    validated.strict_pdf,
-                    validated.font_policy,
-                    validated.source_geometry,
-                )
-                .await
-                .map_err(std::io::Error::other)?;
-                repo.record_source_profile_analysis(id, run_id, validated.profile_analysis)
+                    strict_pdf: validated.strict_pdf,
+                    font_policy: validated.font_policy,
+                    source_geometry: validated.source_geometry,
+                };
+                repo.record_validation_report(id, run_id, validation, validated.profile_analysis)
                     .await
                     .map_err(std::io::Error::other)?;
                 // Publish only complete, validated output sets.

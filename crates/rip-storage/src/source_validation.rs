@@ -1,6 +1,35 @@
 //! Evidence from the trusted worker, distinct from immutable admission tickets.
 use super::*;
 use serde_json::{Value, json};
+pub struct SourceValidation<'a> {
+    pub hash: &'a str,
+    pub bytes: u64,
+    pub pages: u32,
+    pub strict_pdf: bool,
+    pub font_policy: Option<Value>,
+    pub source_geometry: Option<Value>,
+}
+
+fn attach_profile_analysis(report: &mut Value, analysis: Value) -> Result<(), StorageError> {
+    if report["sourceSha256"] != analysis["sourceSha256"]
+        || report["sourceBytes"] != analysis["sourceBytes"]
+        || report.get("colorProfileAnalysis").is_some()
+        || serde_json::to_vec(&analysis)?.len() > 65536
+    {
+        return Err(StorageError::Conflict);
+    }
+    let pages = report["pageCount"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(StorageError::Conflict)?;
+    rip_core::source_profiles::validate(&analysis, Some(pages))
+        .map_err(|_| StorageError::Conflict)?;
+    let digest = rip_digest::digest(&analysis).map_err(|_| StorageError::Conflict)?;
+    report["colorProfileAnalysis"] =
+        json!({"analysis":analysis,"digestProfile":rip_digest::PROFILE,"analysisDigest":digest});
+    Ok(())
+}
+
 impl Repository {
     pub async fn record_source_validation(
         &self,
@@ -49,6 +78,49 @@ impl Repository {
         font_policy: Option<Value>,
         source_geometry: Option<Value>,
     ) -> Result<Value, StorageError> {
+        self.insert_validation_report(
+            id,
+            run,
+            SourceValidation {
+                hash,
+                bytes,
+                pages,
+                strict_pdf,
+                font_policy,
+                source_geometry,
+            },
+            None,
+        )
+        .await
+    }
+
+    /// Publish the worker's inspection and color analysis in one database transaction.
+    pub async fn record_validation_report(
+        &self,
+        id: Uuid,
+        run: Uuid,
+        validation: SourceValidation<'_>,
+        analysis: Value,
+    ) -> Result<Value, StorageError> {
+        self.insert_validation_report(id, run, validation, Some(analysis))
+            .await
+    }
+
+    async fn insert_validation_report(
+        &self,
+        id: Uuid,
+        run: Uuid,
+        validation: SourceValidation<'_>,
+        analysis: Option<Value>,
+    ) -> Result<Value, StorageError> {
+        let SourceValidation {
+            hash,
+            bytes,
+            pages,
+            strict_pdf,
+            font_policy,
+            source_geometry,
+        } = validation;
         if let Some(geometry) = &source_geometry {
             if !strict_pdf {
                 return Err(StorageError::Conflict);
@@ -95,16 +167,8 @@ impl Repository {
         if !(1..=32 * 1024 * 1024).contains(&bytes) || !(1..=100).contains(&pages) {
             return Err(StorageError::Conflict);
         }
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE jobs SET revision=revision WHERE id=?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        let payload: Option<String>=sqlx::query_scalar("SELECT j.payload FROM jobs j JOIN worker_leases l ON j.id=l.job_id WHERE j.id=? AND l.run_id=? AND l.expires_at>? AND json_extract(j.payload,'$.state')='RIPPING'")
-            .bind(id.to_string()).bind(run.to_string()).bind(now()).fetch_optional(&mut *tx).await?;
-        let job: Job = serde_json::from_str(&payload.ok_or(StorageError::Conflict)?)?;
-        if job.worker_run_id != Some(run)
-            || job.source_sha256 != hash
+        let (mut tx, job) = self.worker_transaction(id, run).await?;
+        if job.source_sha256 != hash
             || !rip_core::print::valid_digest(hash)
             || job.selected_engine
                 != Some(
@@ -137,6 +201,9 @@ impl Repository {
                 serde_json::to_value(job.manifest.page_ranges.ranges())?;
             report["renderedPageCount"] = json!(selected.len());
         }
+        if let Some(analysis) = analysis {
+            attach_profile_analysis(&mut report, analysis)?;
+        }
         sqlx::query("INSERT INTO source_validations(job_id,payload) VALUES(?,?)")
             .bind(id.to_string())
             .bind(serde_json::to_string(&report)?)
@@ -152,45 +219,17 @@ impl Repository {
         run: Uuid,
         analysis: Value,
     ) -> Result<Value, StorageError> {
-        if analysis["schemaVersion"] != 1
-            || analysis["profile"] != "org.jrip.source-color-profiles-v1"
-            || analysis["automaticSelection"] != false
-            || analysis["outputIntentIsInputProfile"] != false
-            || !matches!(
-                analysis["status"].as_str(),
-                Some("DECLARATIONS_INSPECTED" | "INCOMPLETE")
-            )
-            || !analysis["profiles"]
-                .as_array()
-                .is_some_and(|profiles| profiles.len() <= 64)
-            || serde_json::to_vec(&analysis)?.len() > 65536
-        {
-            return Err(StorageError::Conflict);
-        }
-        rip_core::pages::validate_page_profile_declarations(&analysis, None)
-            .map_err(|_| StorageError::Conflict)?;
-        let digest = rip_digest::digest(&analysis).map_err(|_| StorageError::Conflict)?;
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE jobs SET revision=revision WHERE id=?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        let raw:Option<String>=sqlx::query_scalar("SELECT v.payload FROM source_validations v JOIN worker_leases l ON v.job_id=l.job_id JOIN jobs j ON j.id=v.job_id WHERE v.job_id=? AND l.run_id=? AND l.expires_at>? AND json_extract(j.payload,'$.state')='RIPPING'")
-            .bind(id.to_string()).bind(run.to_string()).bind(now()).fetch_optional(&mut *tx).await?;
+        let (mut tx, _) = self.worker_transaction(id, run).await?;
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM source_validations WHERE job_id=?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
         let mut report: Value = serde_json::from_str(&raw.ok_or(StorageError::Conflict)?)?;
-        if report["runId"] != run.to_string()
-            || report["sourceSha256"] != analysis["sourceSha256"]
-            || report["sourceBytes"] != analysis["sourceBytes"]
-            || report.get("colorProfileAnalysis").is_some()
-        {
+        if report["runId"] != run.to_string() {
             return Err(StorageError::Conflict);
         }
-        rip_core::pages::validate_page_profile_declarations(
-            &analysis,
-            report["pageCount"].as_u64().map(|n| n as u32),
-        )
-        .map_err(|_| StorageError::Conflict)?;
-        report["colorProfileAnalysis"] = json!({"analysis":analysis,"digestProfile":rip_digest::PROFILE,"analysisDigest":digest});
+        attach_profile_analysis(&mut report, analysis)?;
         sqlx::query("UPDATE source_validations SET payload=? WHERE job_id=?")
             .bind(report.to_string())
             .bind(id.to_string())
@@ -307,6 +346,27 @@ mod tests {
                 .is_err()
             );
         }
+        // A rejected ICC analysis must leave the job eligible for a complete report.
+        let invalid_analysis = json!({
+            "sourceSha256": job.source_sha256, "sourceBytes": 100, "status": "INVALID"
+        });
+        let validation = SourceValidation {
+            hash: &job.source_sha256,
+            bytes: 100,
+            pages: 2,
+            strict_pdf: true,
+            font_policy: Some(policy.clone()),
+            source_geometry: None,
+        };
+        assert!(matches!(
+            repo.record_validation_report(job.id, run, validation, invalid_analysis)
+                .await,
+            Err(StorageError::Conflict)
+        ));
+        assert!(matches!(
+            repo.source_validation(job.id).await,
+            Err(StorageError::NotFound)
+        ));
         let mut report = repo
             .record_source_validation_with_fonts(
                 job.id,
